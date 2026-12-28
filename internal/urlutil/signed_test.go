@@ -1,6 +1,7 @@
 package urlutil
 
 import (
+	"errors"
 	"net/url"
 	"testing"
 	"time"
@@ -66,6 +67,35 @@ func TestSignedURL(t *testing.T) {
 				t.Errorf("signedURL() = %v", diff)
 			}
 		})
+	}
+}
+
+func TestSignedURL_Validate_Expired(t *testing.T) {
+	t.Parallel()
+
+	issued := time.Unix(1574117851, 0)
+	signed := NewSignedURL([]byte("test-key"), &url.URL{Scheme: "https", Host: "pomerium.io", RawQuery: "a=1"})
+	signed.timeNow = func() time.Time { return issued }
+	u := *signed.Sign()
+
+	validate := func(u url.URL, key string) error {
+		s := NewSignedURL([]byte(key), &u)
+		s.timeNow = func() time.Time { return issued.Add(time.Hour) }
+		return s.Validate()
+	}
+
+	if err := validate(u, "test-key"); !errors.Is(err, ErrExpired) {
+		t.Errorf("signed and expired: got %v, want ErrExpired", err)
+	}
+	// ErrExpired must not be returned for a URL we did not sign
+	if err := validate(u, "other-key"); err == nil || errors.Is(err, ErrExpired) {
+		t.Errorf("other key and expired: got %v, want an hmac error", err)
+	}
+	q := u.Query()
+	q.Set("a", "2")
+	u.RawQuery = q.Encode()
+	if err := validate(u, "test-key"); err == nil || errors.Is(err, ErrExpired) {
+		t.Errorf("changed and expired: got %v, want an hmac error", err)
 	}
 }
 

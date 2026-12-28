@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -28,10 +30,12 @@ import (
 	"github.com/pomerium/pomerium/internal/handlers"
 	"github.com/pomerium/pomerium/internal/httputil"
 	"github.com/pomerium/pomerium/internal/log"
+	"github.com/pomerium/pomerium/internal/middleware"
 	"github.com/pomerium/pomerium/internal/sessions"
 	mstore "github.com/pomerium/pomerium/internal/sessions/mock"
 	"github.com/pomerium/pomerium/internal/urlutil"
 	"github.com/pomerium/pomerium/pkg/cryptutil"
+	"github.com/pomerium/pomerium/pkg/endpoints"
 	configproto "github.com/pomerium/pomerium/pkg/grpc/config"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/grpc/session"
@@ -531,6 +535,121 @@ func TestAuthenticate_OAuthCallback_CSRF(t *testing.T) {
 
 			result := w.Result()
 			assert.Equal(t, c.expectedStatus, result.StatusCode)
+		})
+	}
+}
+
+// signingFlow checks signatures the way the real flows do.
+type signingFlow struct {
+	stubFlow
+	key []byte
+}
+
+func (f *signingFlow) VerifyAuthenticateSignature(r *http.Request) error {
+	return middleware.ValidateRequestURL(r, f.key)
+}
+
+func (f *signingFlow) PersistSession(
+	context.Context, http.ResponseWriter, *session.Handle, identity.SessionClaims, *oauth2.Token,
+) error {
+	return errors.New("no session may be saved")
+}
+
+func TestAuthenticate_OAuthCallback_Expired(t *testing.T) {
+	t.Parallel()
+
+	key := cryptutil.NewKey()
+	aead, err := chacha20poly1305.NewX(cryptutil.NewKey())
+	require.NoError(t, err)
+	authURL, _ := url.Parse("https://auth.example.com")
+	a := testAuthenticate(t)
+	a.cfg = getAuthenticateConfig(WithGetIdentityProvider(func(_ context.Context, _ oteltrace.TracerProvider, _ *config.Options, _ string) (identity.Authenticator, error) {
+		return nil, errors.New("the code may not be redeemed")
+	}))
+	csrf := newCSRFCookieValidation(cryptutil.NewKey(), "_csrf", http.SameSiteLaxMode)
+	a.state.Store(&authenticateState{
+		redirectURL:         authURL,
+		sessionHandleWriter: &mstore.Store{SaveError: errors.New("no session may be saved")},
+		cookieCipher:        aead,
+		csrf:                csrf,
+		flow:                &signingFlow{key: key},
+	})
+	a.options.Store(new(config.Options))
+	csrfCookie, token := getCSRFCookieAndTokenForTest(t, csrf)
+	otherCookie, _ := getCSRFCookieAndTokenForTest(t, csrf)
+
+	const app = "https://app.example.com/page?x=1&y=2"
+	const evil = "https://evil.example.net/"
+	// a URL on the authenticate service, signed long enough ago to have expired as well
+	signedURL := func(key []byte, path string, q url.Values, age time.Duration) string {
+		u := authURL.ResolveReference(&url.URL{Path: path})
+		q = maps.Clone(q)
+		issued, expiry := time.Now().Add(-age).Unix(), time.Now().Add(-age+5*time.Minute).Unix()
+		q.Set(urlutil.QueryHmacIssued, strconv.FormatInt(issued, 10))
+		q.Set(urlutil.QueryHmacExpiry, strconv.FormatInt(expiry, 10))
+		u.RawQuery = q.Encode()
+		sig := cryptutil.GenerateHMAC(fmt.Append(nil, u.String(), issued, expiry), key)
+		q.Set(urlutil.QueryHmacSignature, base64.URLEncoding.EncodeToString(sig))
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	to := func(uri string) url.Values {
+		return url.Values{urlutil.QueryRedirectURI: {uri}, urlutil.QueryIdentityProviderID: {"idp"}}
+	}
+	signIn := endpoints.PathPomeriumSignIn
+	good := signedURL(key, signIn, to(app), time.Hour)
+	tampered, _ := url.Parse(good)
+	q := tampered.Query()
+	q.Set(urlutil.QueryRedirectURI, evil)
+	tampered.RawQuery = q.Encode()
+	programmatic := to(app)
+	programmatic.Set(urlutil.QueryCallbackURI, "https://app.example.com/.pomerium/callback/")
+
+	for _, tt := range []struct {
+		name     string
+		signIn   string
+		age      time.Duration
+		cookie   *http.Cookie
+		location string // empty: 400
+	}{
+		{"expired", good, time.Hour, csrfCookie, app},
+		{"state expired, URL still in its leeway", signedURL(key, signIn, to(app), 5*time.Minute+10*time.Second), 5*time.Minute + 10*time.Second, csrfCookie, app},
+		{"unsigned", authURL.String() + signIn + "?" + to(evil).Encode(), time.Hour, csrfCookie, ""},
+		{"changed redirect URI", tampered.String(), time.Hour, csrfCookie, ""},
+		{"signed with another key", signedURL(cryptutil.NewKey(), signIn, to(evil), time.Hour), time.Hour, csrfCookie, ""},
+		{"signed dashboard URL", signedURL(key, "/.pomerium/", to(evil), time.Hour), time.Hour, csrfCookie, ""},
+		{"programmatic login", signedURL(key, signIn, programmatic, time.Hour), time.Hour, csrfCookie, ""},
+		{"no redirect URI", signedURL(key, signIn, url.Values{}, time.Hour), time.Hour, csrfCookie, ""},
+		{"another CSRF cookie", good, time.Hour, otherCookie, ""},
+		{"no CSRF cookie", good, time.Hour, nil, ""},
+		{"from the future", good, -time.Hour, csrfCookie, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			state := testOAuthState{
+				Token:       token,
+				Timestamp:   time.Now().Add(-tt.age).Unix(),
+				RedirectURI: tt.signIn,
+			}.Encode(aead)
+			r := httptest.NewRequest(http.MethodGet, "/oauth2/callback?"+url.Values{
+				"code": {"code"}, "state": {state},
+			}.Encode(), nil)
+			r.Header.Set("Accept", "application/json")
+			if tt.cookie != nil {
+				r.AddCookie(tt.cookie)
+			}
+			w := httptest.NewRecorder()
+			httputil.HandlerFunc(a.OAuthCallback).ServeHTTP(w, r)
+
+			res := w.Result()
+			assert.Equal(t, tt.location, res.Header.Get("Location"))
+			if tt.location == "" {
+				assert.Equal(t, http.StatusBadRequest, res.StatusCode)
+				return
+			}
+			assert.Equal(t, http.StatusFound, res.StatusCode)
+			assert.Empty(t, res.Cookies())
 		})
 	}
 }

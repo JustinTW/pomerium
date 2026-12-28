@@ -3,6 +3,7 @@ package authenticate
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -342,6 +343,13 @@ func (a *Authenticate) getOAuthCallback(w http.ResponseWriter, r *http.Request) 
 
 	// verify that the returned timestamp is valid
 	if err := cryptutil.ValidTimestamp(statePayload[1]); err != nil {
+		if errors.Is(err, cryptutil.ErrTimestampExpired) {
+			if appURL, ok := a.expiredSignInRedirect(redirectURL); ok {
+				log.FromRequest(r).Info().Str("host", appURL.Host).
+					Msg("authenticate: sign-in expired, redirecting to the original URL")
+				return appURL, nil
+			}
+		}
 		return nil, httputil.NewError(http.StatusBadRequest, err).WithDescription(fmt.Sprintf(`
 The request expired. This may be because a login attempt took too long, or because the server's clock is out of sync.
 
@@ -401,6 +409,38 @@ Or contact your administrator.
 	}
 
 	return redirectURL, nil
+}
+
+// expiredSignInRedirect returns the URL the user first asked for, given the sign_in URL from the
+// state of a sign-in that expired. Going back in the browser to the identity provider's page after
+// signing in replays the old sign-in: the user already has a session, so sending them to the URL
+// opens it, and anyone without a session starts a new sign-in there. Nothing from the expired
+// sign-in is used.
+//
+// Pomerium puts the sign_in URL in the state before checking its signature, so check it here, or
+// anyone could make a link that ends on another site. Other signed URLs are refused as well: the
+// redirect URI in a signed dashboard URL can come from the Referer header.
+func (a *Authenticate) expiredSignInRedirect(signInURL *url.URL) (*url.URL, bool) {
+	q := signInURL.Query()
+	// a programmatic login hands a token to its redirect URI, so there is nothing to open
+	if signInURL.Path != endpoints.PathPomeriumSignIn || q.Has(urlutil.QueryCallbackURI) {
+		return nil, false
+	}
+
+	err := a.state.Load().flow.VerifyAuthenticateSignature(&http.Request{
+		Method: http.MethodGet,
+		Host:   signInURL.Host,
+		URL:    signInURL,
+	})
+	if err != nil && !errors.Is(err, urlutil.ErrExpired) {
+		return nil, false
+	}
+
+	appURL, err := urlutil.ParseAndValidateURL(q.Get(urlutil.QueryRedirectURI))
+	if err != nil {
+		return nil, false
+	}
+	return appURL, true
 }
 
 func (a *Authenticate) getSessionHandleFromRequest(r *http.Request) (*session.Handle, error) {

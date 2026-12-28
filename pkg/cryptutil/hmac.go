@@ -13,9 +13,11 @@ const (
 	DefaultLeeway = 5.0 * time.Minute
 )
 
+// ErrTimestampExpired is returned by ValidTimestamp when the timestamp is older than DefaultLeeway.
+var ErrTimestampExpired = errors.New("internal/cryptutil: timestamp expired")
+
 var (
 	errTimestampMalformed = errors.New("internal/cryptutil: timestamp malformed")
-	errTimestampExpired   = errors.New("internal/cryptutil: timestamp expired")
 	errTimestampTooSoon   = errors.New("internal/cryptutil: timestamp too soon")
 )
 
@@ -45,7 +47,7 @@ func ValidTimestamp(ts string) error {
 	// unix time in seconds
 	tm := time.Unix(timeStamp, 0)
 	if time.Since(tm) > DefaultLeeway {
-		return errTimestampExpired
+		return ErrTimestampExpired
 	}
 	if time.Until(tm) > DefaultLeeway {
 		return errTimestampTooSoon

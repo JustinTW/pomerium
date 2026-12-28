@@ -51,7 +51,8 @@ func (su *SignedURL) String() string {
 	return su.uri.String()
 }
 
-// Validate checks to see if a signed URL is valid.
+// Validate checks to see if a signed URL is valid. It returns ErrExpired only when the signature is
+// correct and the URL has expired.
 func (su *SignedURL) Validate() error {
 	now := su.timeNow()
 	params := su.uri.Query()
@@ -72,20 +73,21 @@ func (su *SignedURL) Validate() error {
 		return err
 	}
 
-	if expiry != nil && now.Add(-DefaultLeeway).After(expiry.Time()) {
-		return ErrExpired
-	}
-
-	if issued != nil && now.Add(DefaultLeeway).Before(issued.Time()) {
-		return ErrIssuedInTheFuture
-	}
-
+	// Check the signature before the times, so that ErrExpired means the URL is one we signed.
 	validHMAC := cryptutil.CheckHMAC(
 		fmt.Append(nil, su.uri.String(), issued, expiry),
 		sig,
 		su.key)
 	if !validHMAC {
 		return fmt.Errorf("internal/urlutil: hmac failed")
+	}
+
+	if expiry != nil && now.Add(-DefaultLeeway).After(expiry.Time()) {
+		return ErrExpired
+	}
+
+	if issued != nil && now.Add(DefaultLeeway).Before(issued.Time()) {
+		return ErrIssuedInTheFuture
 	}
 	return nil
 }
