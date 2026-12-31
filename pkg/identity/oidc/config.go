@@ -13,6 +13,7 @@ type config struct {
 	getVerifier                    func(provider *oidc.Provider) *oidc.IDTokenVerifier
 	getOauthConfig                 func(provider *oidc.Provider) *oauth2.Config
 	getExchangeOptions             func(context.Context, *oauth2.Config) []oauth2.AuthCodeOption
+	skipUserInfo                   bool
 }
 
 // An Option customizes the config.
@@ -57,5 +58,13 @@ func WithGetVerifier(f func(*oidc.Provider) *oidc.IDTokenVerifier) Option {
 func WithGetExchangeOptions(f func(context.Context, *oauth2.Config) []oauth2.AuthCodeOption) Option {
 	return func(cfg *config) {
 		cfg.getExchangeOptions = f
+	}
+}
+
+// WithSkipUserInfo leaves out the user info request, for a provider whose access tokens the user
+// info endpoint does not take. The user's claims then come from the ID token alone.
+func WithSkipUserInfo(skip bool) Option {
+	return func(cfg *config) {
+		cfg.skipUserInfo = skip
 	}
 }

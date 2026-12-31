@@ -224,6 +224,10 @@ func (p *Provider) UpdateUserInfo(ctx context.Context, t *oauth2.Token, v any) e
 	ctx, span := trace.Continue(ctx, "oidc: update user info")
 	defer span.End()
 
+	if p.cfg.skipUserInfo {
+		return nil
+	}
+
 	pp, err := p.GetProvider()
 	if err != nil {
 		return err

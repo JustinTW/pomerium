@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/go-jose/go-jose/v3/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
 	"github.com/pomerium/pomerium/internal/testutil"
 	"github.com/pomerium/pomerium/pkg/identity/oauth"
@@ -30,6 +32,57 @@ func TestAuthCodeOptions(t *testing.T) {
 	p, err = New(t.Context(), &options)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{}, p.AuthCodeOptions)
+}
+
+func TestUserInfo(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		scopes []string
+		called bool
+	}{
+		{"default scopes", nil, true},
+		{"OpenID Connect scopes", []string{"openid", "profile", "email", "offline_access"}, true},
+		{"Microsoft Graph scope", []string{"openid", "https://graph.microsoft.com/User.Read"}, true},
+		{"another API", []string{"openid", "profile", "api://client/access"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var srvURL string
+			called := false
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				json.NewEncoder(w).Encode(map[string]any{
+					"issuer":            srvURL,
+					"token_endpoint":    srvURL + "/token",
+					"jwks_uri":          srvURL + "/keys",
+					"userinfo_endpoint": srvURL + "/userinfo",
+				})
+			})
+			// Microsoft Graph's answer to a token issued for another API
+			mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, _ *http.Request) {
+				called = true
+				w.WriteHeader(http.StatusUnauthorized)
+			})
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+			srvURL = srv.URL
+
+			redirectURL, err := url.Parse("https://authenticate.example.com/oauth2/callback")
+			require.NoError(t, err)
+			p, err := New(t.Context(), &oauth.Options{ProviderURL: srvURL, RedirectURL: redirectURL, Scopes: tc.scopes})
+			require.NoError(t, err)
+
+			claims := map[string]any{"email": "user@example.com"}
+			err = p.UpdateUserInfo(t.Context(), &oauth2.Token{AccessToken: "token"}, &claims)
+			assert.Equal(t, tc.called, called)
+			assert.Equal(t, tc.called, err != nil)
+			assert.Equal(t, "user@example.com", claims["email"])
+		})
+	}
 }
 
 func TestVerifyAccessToken(t *testing.T) {

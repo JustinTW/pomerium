@@ -66,7 +66,8 @@ func New(ctx context.Context, o *oauth.Options) (*Provider, error) {
 				// https://github.com/pomerium/pomerium/issues/1605
 				SkipIssuerCheck: o.ProviderURL == defaultProviderURL,
 			})
-		}))
+		}),
+		pom_oidc.WithSkipUserInfo(requestsOtherAPI(o.Scopes)))
 	if err != nil {
 		return nil, fmt.Errorf("%s: failed creating oidc provider: %w", Name, err)
 	}
@@ -80,6 +81,15 @@ func New(ctx context.Context, o *oauth.Options) (*Provider, error) {
 	p.accessTokenVerifierCtx = ctx
 
 	return &p, nil
+}
+
+// requestsOtherAPI reports whether the scopes ask for a token to an API other than Microsoft Graph,
+// such as api://<client id>/access. Azure issues an access token for one API only, and its user info
+// endpoint is Microsoft Graph's, which refuses a token issued for another.
+func requestsOtherAPI(scopes []string) bool {
+	return slices.ContainsFunc(scopes, func(scope string) bool {
+		return strings.Contains(scope, "://") && !strings.HasPrefix(scope, "https://graph.microsoft.com/")
+	})
 }
 
 // Name returns the provider name.
